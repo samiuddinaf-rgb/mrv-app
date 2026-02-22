@@ -1,0 +1,24 @@
+# Build input hygiene for EAS archive upload
+.git
+.git/**
+.expo
+.expo/**
+.vscode
+.vscode/**
+node_modules
+node_modules/**
+app-example
+app-example/**
+dist
+dist/**
+web-build
+web-build/**
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
+.env*.local
+
+# Keep Expo type stub out of upload
+expo-env.d.ts

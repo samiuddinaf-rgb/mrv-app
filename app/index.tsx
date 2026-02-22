@@ -1,7 +1,10 @@
 import { Ionicons } from "@expo/vector-icons";
-import React, { useMemo, useState } from "react";
+import * as Location from "expo-location";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Alert,
+  Linking,
+  Platform,
   SafeAreaView,
   ScrollView,
   StatusBar,
@@ -11,6 +14,14 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { getGoogleMapsRouteDistanceKm } from "./backend";
+import {
+  isBackgroundRideTrackerRunning,
+  loadRideTrackerSnapshot,
+  resetRideTrackerSnapshot,
+  startBackgroundRideTracker,
+  stopBackgroundRideTracker,
+} from "./ride-tracker";
 
 type Mode = "grid" | "solar" | "hybrid";
 
@@ -360,11 +371,279 @@ function AddTripScreen({
   factors: EmissionFactors;
   onAddTrip: (trip: Omit<Trip, "id">) => void;
 }) {
+  const googleMapsApiKey = process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ?? "";
+  const hasGoogleMapsKey = googleMapsApiKey.length > 0;
+
   const [mode, setMode] = useState<Mode>("grid");
-  const [date, setDate] = useState("2025-12-05");
-  const [distance, setDistance] = useState("18.0");
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [distance, setDistance] = useState("");
   const [whPerKm, setWhPerKm] = useState("40");
   const [note, setNote] = useState("Evening deliveries");
+  const [isTracking, setIsTracking] = useState(false);
+  const [isResolvingGoogle, setIsResolvingGoogle] = useState(false);
+  const [trackedDistanceKm, setTrackedDistanceKm] = useState(0);
+  const [gpsSamples, setGpsSamples] = useState(0);
+  const [distanceSource, setDistanceSource] = useState<"manual" | "gps" | "google_maps">("manual");
+  const [trackerNotice, setTrackerNotice] = useState<string | null>(null);
+  const [rideStartedAt, setRideStartedAt] = useState<string | null>(null);
+
+  const promptOpenSettings = (message: string) => {
+    Alert.alert("Location access needed", message, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Open Settings",
+        onPress: () => {
+          void Linking.openSettings();
+        },
+      },
+    ]);
+  };
+
+  useEffect(() => {
+    let isMounted = true;
+
+    const syncSnapshotOnMount = async () => {
+      const [running, snapshot] = await Promise.all([
+        isBackgroundRideTrackerRunning(),
+        loadRideTrackerSnapshot(),
+      ]);
+      if (!isMounted) return;
+
+      setTrackedDistanceKm(snapshot.distanceKm);
+      setGpsSamples(snapshot.samples);
+      if (snapshot.distanceKm > 0) {
+        setDistance(snapshot.distanceKm.toFixed(2));
+        setDistanceSource("gps");
+      }
+      if (snapshot.startedAtIso) {
+        setRideStartedAt(new Date(snapshot.startedAtIso).toLocaleTimeString());
+      }
+      if (running) {
+        setIsTracking(true);
+        setTrackerNotice(
+          "Ride resumed. Tracking is active and will continue in background.",
+        );
+      }
+    };
+
+    void syncSnapshotOnMount();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTracking) return;
+
+    const syncSnapshot = async () => {
+      const snapshot = await loadRideTrackerSnapshot();
+      setTrackedDistanceKm(snapshot.distanceKm);
+      setGpsSamples(snapshot.samples);
+      setDistance(snapshot.distanceKm.toFixed(2));
+      if (snapshot.startedAtIso) {
+        setRideStartedAt(new Date(snapshot.startedAtIso).toLocaleTimeString());
+      }
+    };
+
+    void syncSnapshot();
+    const timer = setInterval(() => {
+      void syncSnapshot();
+    }, 2000);
+
+    return () => clearInterval(timer);
+  }, [isTracking]);
+
+  const ensureLocationAccess = async (): Promise<boolean> => {
+    if (Platform.OS === "web") {
+      Alert.alert(
+        "Use Android or iOS app",
+        "Background ride tracking works on mobile builds, not in web browser mode.",
+      );
+      return false;
+    }
+
+    const servicesEnabled = await Location.hasServicesEnabledAsync();
+    if (!servicesEnabled) {
+      Alert.alert(
+        "Enable location services",
+        "Turn on device location services to start ride tracking.",
+      );
+      return false;
+    }
+
+    let permission = await Location.getForegroundPermissionsAsync();
+    if (permission.status !== "granted") {
+      permission = await Location.requestForegroundPermissionsAsync();
+    }
+    if (permission.status !== "granted") {
+      if (!permission.canAskAgain) {
+        promptOpenSettings(
+          "Location permission is blocked. Enable it in device settings to track rides.",
+        );
+      } else {
+        Alert.alert(
+          "Permission required",
+          "Location access is required to auto-measure ride distance.",
+        );
+      }
+      return false;
+    }
+
+    if (Platform.OS === "android") {
+      try {
+        await Location.enableNetworkProviderAsync();
+      } catch {
+        // User may dismiss the high-accuracy prompt; GPS can still continue.
+      }
+    }
+
+    return true;
+  };
+
+  const ensureBackgroundLocationAccess = async (): Promise<boolean> => {
+    let permission = await Location.getBackgroundPermissionsAsync();
+    if (permission.status !== "granted") {
+      permission = await Location.requestBackgroundPermissionsAsync();
+    }
+
+    if (permission.status !== "granted") {
+      if (!permission.canAskAgain) {
+        promptOpenSettings(
+          "Background location permission is blocked. Enable it in settings for ride tracking while minimized.",
+        );
+      } else {
+        Alert.alert(
+          "Background permission required",
+          "Allow background location so distance keeps tracking when the app is minimized.",
+        );
+      }
+      return false;
+    }
+
+    return true;
+  };
+
+  const startRideTracking = async () => {
+    if (isTracking || isResolvingGoogle) return;
+
+    try {
+      const hasForegroundAccess = await ensureLocationAccess();
+      if (!hasForegroundAccess) {
+        return;
+      }
+      const hasBackgroundAccess = await ensureBackgroundLocationAccess();
+      if (!hasBackgroundAccess) {
+        return;
+      }
+
+      setTrackerNotice(null);
+      setDistance("0.00");
+      setTrackedDistanceKm(0);
+      setGpsSamples(0);
+      setDistanceSource("gps");
+      setDate(new Date().toISOString().slice(0, 10));
+
+      const startedAtIso = new Date().toISOString();
+      await resetRideTrackerSnapshot(startedAtIso);
+      await startBackgroundRideTracker();
+
+      setRideStartedAt(new Date(startedAtIso).toLocaleTimeString());
+      setIsTracking(true);
+      setTrackerNotice(
+        "Ride started. Tracking will continue if you minimize the app.",
+      );
+    } catch (error) {
+      setIsTracking(false);
+      const message =
+        error instanceof Error && error.message.includes("expo-task-manager")
+          ? "Background tracker dependency missing. Run `npx expo install expo-task-manager`."
+          : "Could not start tracking. Check location permissions and try again.";
+      setTrackerNotice(message);
+    }
+  };
+
+  const promptStartRide = () => {
+    Alert.alert(
+      "Start ride tracking?",
+      "The app will begin GPS distance collection until you finish the ride.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Start ride",
+          onPress: () => {
+            void startRideTracking();
+          },
+        },
+      ],
+    );
+  };
+
+  const stopRideTracking = async () => {
+    if (!isTracking) return;
+
+    await stopBackgroundRideTracker();
+    setIsTracking(false);
+
+    const snapshot = await loadRideTrackerSnapshot();
+    setTrackedDistanceKm(snapshot.distanceKm);
+    setGpsSamples(snapshot.samples);
+    setDistance(snapshot.distanceKm.toFixed(2));
+    const finalizedPoints = snapshot.points;
+
+    if (!hasGoogleMapsKey) {
+      setDistanceSource("gps");
+      setTrackerNotice(
+        "Ride stopped. Google Maps API key missing, so GPS distance was retained.",
+      );
+      return;
+    }
+    if (finalizedPoints.length < 2) {
+      setDistanceSource("gps");
+      setTrackerNotice(
+        "Ride stopped. Not enough GPS points for Google Maps distance lookup.",
+      );
+      return;
+    }
+
+    setIsResolvingGoogle(true);
+    const googleDistanceKm = await getGoogleMapsRouteDistanceKm(
+      finalizedPoints,
+      googleMapsApiKey,
+    );
+    setIsResolvingGoogle(false);
+
+    if (googleDistanceKm && Number.isFinite(googleDistanceKm) && googleDistanceKm > 0) {
+      setTrackedDistanceKm(googleDistanceKm);
+      setDistance(googleDistanceKm.toFixed(2));
+      setDistanceSource("google_maps");
+      setTrackerNotice("Ride stopped. Distance reconciled with Google Maps Directions API.");
+      return;
+    }
+
+    setDistanceSource("gps");
+    setTrackerNotice(
+      "Ride stopped. Google Maps lookup failed, so GPS distance was retained.",
+    );
+  };
+
+  const promptStopRide = () => {
+    Alert.alert("Finish ride?", "Stop tracking and finalize the measured distance.", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Finish ride",
+        onPress: () => {
+          void stopRideTracking();
+        },
+      },
+    ]);
+  };
+
+  const handleDistanceChange = (value: string) => {
+    setDistance(value);
+    if (!isTracking && !isResolvingGoogle) {
+      setDistanceSource("manual");
+    }
+  };
 
   const preview = useMemo(() => {
     const parsedDistance = parseFloat(distance);
@@ -386,6 +665,11 @@ function AddTripScreen({
   }, [date, distance, factors, mode, note, whPerKm]);
 
   const handleSubmit = () => {
+    if (isTracking || isResolvingGoogle) {
+      Alert.alert("Ride active", "Finish the ride before saving this trip.");
+      return;
+    }
+
     const parsedDistance = parseFloat(distance);
     const parsedWh = parseFloat(whPerKm);
     if (!Number.isFinite(parsedDistance) || !Number.isFinite(parsedWh)) {
@@ -402,10 +686,79 @@ function AddTripScreen({
     setDistance("");
     setWhPerKm("");
     setNote("");
+    setTrackedDistanceKm(0);
+    setGpsSamples(0);
+    setDistanceSource("manual");
+    setTrackerNotice(null);
+    setRideStartedAt(null);
+    void resetRideTrackerSnapshot();
   };
+
+  const rideStatus = isResolvingGoogle
+    ? "Resolving route with Google Maps..."
+    : isTracking
+      ? "Tracking in foreground/background"
+      : "Idle";
+  const distanceSourceLabel =
+    distanceSource === "google_maps"
+      ? "Google Maps API"
+      : distanceSource === "gps"
+        ? "GPS tracking"
+        : "Manual entry";
 
   return (
     <ScrollView contentContainerStyle={styles.scrollPad} keyboardShouldPersistTaps="handled">
+      <View style={styles.card}>
+        <View style={styles.cardHeader}>
+          <Text style={styles.cardTitle}>Ride tracker</Text>
+          <Text style={styles.cardSubtitle}>Prompt, start, and stop trip measurement from live location</Text>
+        </View>
+        <View style={styles.rideStatsRow}>
+          <View style={styles.rideStatCard}>
+            <Text style={styles.rideStatLabel}>Distance</Text>
+            <Text style={styles.rideStatValue}>{formatNumber(trackedDistanceKm, 2)} km</Text>
+          </View>
+          <View style={styles.rideStatCard}>
+            <Text style={styles.rideStatLabel}>Samples</Text>
+            <Text style={styles.rideStatValue}>{gpsSamples}</Text>
+          </View>
+          <View style={styles.rideStatCard}>
+            <Text style={styles.rideStatLabel}>Source</Text>
+            <Text style={styles.rideStatValue}>{distanceSourceLabel}</Text>
+          </View>
+        </View>
+        <Text style={styles.rideStatusText}>Status: {rideStatus}</Text>
+        {rideStartedAt && <Text style={styles.rideMetaText}>Started at: {rideStartedAt}</Text>}
+        {trackerNotice && <Text style={styles.rideMetaText}>{trackerNotice}</Text>}
+        {!hasGoogleMapsKey && (isTracking || trackedDistanceKm > 0) && (
+          <Text style={styles.rideWarningText}>
+            Set `EXPO_PUBLIC_GOOGLE_MAPS_API_KEY` in your `.env` file to enable Google Maps distance reconciliation.
+          </Text>
+        )}
+        <View style={styles.rideActionsRow}>
+          <TouchableOpacity
+            style={[styles.rideActionButton, (isTracking || isResolvingGoogle) && styles.rideActionButtonDisabled]}
+            disabled={isTracking || isResolvingGoogle}
+            onPress={promptStartRide}
+          >
+            <Ionicons name="play" size={16} color={palette.ink} style={{ marginRight: 6 }} />
+            <Text style={styles.rideActionButtonText}>Start ride</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[
+              styles.rideActionButton,
+              styles.rideStopButton,
+              (!isTracking || isResolvingGoogle) && styles.rideActionButtonDisabled,
+            ]}
+            disabled={!isTracking || isResolvingGoogle}
+            onPress={promptStopRide}
+          >
+            <Ionicons name="stop" size={16} color={palette.text} style={{ marginRight: 6 }} />
+            <Text style={styles.rideStopButtonText}>Finish ride</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Trip details</Text>
         <Text style={styles.cardSubtitle}>Enter the raw data captured during the ride</Text>
@@ -423,11 +776,12 @@ function AddTripScreen({
           <Field label="Distance (km)">
             <TextInput
               value={distance}
-              onChangeText={setDistance}
+              onChangeText={handleDistanceChange}
               keyboardType="decimal-pad"
               placeholder="18.0"
               placeholderTextColor={palette.muted}
-              style={styles.input}
+              style={[styles.input, (isTracking || isResolvingGoogle) && styles.inputDisabled]}
+              editable={!isTracking && !isResolvingGoogle}
             />
           </Field>
         </View>
@@ -459,7 +813,11 @@ function AddTripScreen({
           />
         </Field>
 
-        <TouchableOpacity style={styles.primaryButton} onPress={handleSubmit}>
+        <TouchableOpacity
+          style={[styles.primaryButton, (isTracking || isResolvingGoogle) && styles.primaryButtonDisabled]}
+          onPress={handleSubmit}
+          disabled={isTracking || isResolvingGoogle}
+        >
           <Ionicons name="save" size={18} color={palette.ink} style={{ marginRight: 6 }} />
           <Text style={styles.primaryButtonText}>Save trip and compute</Text>
         </TouchableOpacity>
@@ -951,6 +1309,74 @@ const styles = StyleSheet.create({
     color: palette.muted,
     marginTop: 4,
   },
+  rideStatsRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 2,
+  },
+  rideStatCard: {
+    flex: 1,
+    backgroundColor: palette.surfaceAlt,
+    borderWidth: 1,
+    borderColor: palette.border,
+    borderRadius: 12,
+    padding: 10,
+  },
+  rideStatLabel: {
+    color: palette.muted,
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  rideStatValue: {
+    color: palette.text,
+    fontSize: 14,
+    fontWeight: "700",
+    marginTop: 6,
+  },
+  rideStatusText: {
+    color: palette.primary,
+    marginTop: 10,
+    fontWeight: "700",
+  },
+  rideMetaText: {
+    color: palette.muted,
+    marginTop: 4,
+  },
+  rideWarningText: {
+    color: palette.amber,
+    marginTop: 8,
+    lineHeight: 18,
+  },
+  rideActionsRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 12,
+  },
+  rideActionButton: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: palette.primary,
+  },
+  rideActionButtonDisabled: {
+    opacity: 0.4,
+  },
+  rideActionButtonText: {
+    color: palette.ink,
+    fontWeight: "800",
+  },
+  rideStopButton: {
+    backgroundColor: palette.surfaceAlt,
+    borderWidth: 1,
+    borderColor: palette.border,
+  },
+  rideStopButtonText: {
+    color: palette.text,
+    fontWeight: "800",
+  },
   trendRow: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -1043,6 +1469,9 @@ const styles = StyleSheet.create({
     color: palette.text,
     fontWeight: "600",
   },
+  inputDisabled: {
+    opacity: 0.55,
+  },
   textArea: {
     height: 90,
     textAlignVertical: "top",
@@ -1086,6 +1515,9 @@ const styles = StyleSheet.create({
     color: palette.ink,
     fontWeight: "800",
     fontSize: 15,
+  },
+  primaryButtonDisabled: {
+    opacity: 0.5,
   },
   previewRow: {
     flexDirection: "row",
@@ -1228,4 +1660,3 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
 });
-
