@@ -1,50 +1,75 @@
-# Welcome to your Expo app 👋
+﻿# MRV EV Carbon App
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Mobile MRV prototype for EV carbon-credit use cases.
 
-## Get started
+## What It Does
 
-1. Install dependencies
+- Logs EV trips (date, distance, mode, Wh/km, notes)
+- Calculates EV emissions, baseline emissions, and CO2 savings
+- Shows dashboard summaries and trip history
+- Supports ride tracking with location permissions
+- Supports background ride tracking on Android/iOS
+- Optionally reconciles route distance using Google Maps Directions API
 
-   ```bash
-   npm install
-   ```
+## Tech Stack
 
-2. Start the app
+- Expo + React Native + TypeScript
+- Expo Router
+- Expo Location
+- Expo Task Manager
 
-   ```bash
-   npx expo start
-   ```
+## Project Structure
 
-In the output, you'll find options to open the app in a
+- `app/index.tsx` main UI and ride flow
+- `app/backend.ts` MRV and distance calculation helpers
+- `app/ride-tracker.ts` background ride tracking logic
+- `app.json` Expo app config and permissions
+- `eas.json` build profiles (APK and production bundle)
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
+## Local Setup
 
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
+1. Install dependencies:
 
 ```bash
-npm run reset-project
+npm install
+npx expo install expo-location expo-task-manager expo-file-system
 ```
 
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
+2. Optional: add Google Maps API key (`.env`):
 
-## Learn more
+```bash
+EXPO_PUBLIC_GOOGLE_MAPS_API_KEY=your_key_here
+```
 
-To learn more about developing your project with Expo, look at the following resources:
+3. Start dev server:
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+```bash
+npx expo start
+```
 
-## Join the community
+## Build APK
 
-Join our community of developers creating universal apps.
+1. Install EAS CLI and login:
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+```bash
+npm install -g eas-cli
+eas login
+```
+
+2. Build Android APK (internal distribution):
+
+```bash
+eas build -p android --profile preview
+```
+
+3. Build production Android App Bundle (Play Store):
+
+```bash
+eas build -p android --profile production
+```
+
+## Notes
+
+- Background/minimized ride tracking works on Android/iOS, not web.
+- Web mode is for UI testing only; location behavior is limited.
+- If EAS build fails on Windows with tar permission errors, remove read-only attributes and retry with `--clear-cache`.
